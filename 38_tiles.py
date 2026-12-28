@@ -39,12 +39,22 @@
 실행:
   python 38_tiles.py factory --grid 2x2 --gt data/factory/gt/prepared.ply
   python 38_tiles.py factory --grid 6x9 --only f1_struct_x2y3   # 한 타일만 (시험용)
+  python 38_tiles.py factory --grid 2x2 --tile-workers 4        # 타일 4개를 동시에 (build_parallel 참고)
 """
 import argparse
+import contextlib
+import ctypes
 import importlib
+import io
 import json
+import multiprocessing as mp
+import multiprocessing.connection
+import os
 import shutil
+import signal
+import sys
 import time
+import traceback
 from pathlib import Path
 
 import numpy as np
@@ -73,6 +83,8 @@ LEVEL, PREFIX = "1F", "f1_struct"   # tiles.json 의 level, 모델 폴더 이름
 SEAM_OK = 0.01             # 이음매: 경계 점이 상대 타일 메시에서 이 이내면 맞닿은 것 [m]
 SEAM_GAP = 0.05            # 이보다 멀면 건너편에 면이 없는 것 (구멍)이라 따로 센다 [m]
 WORLD = "{name}_world"
+PARALLEL_POISSON_THREADS = 1   # 타일을 동시에 만들 때 타일마다의 Poisson 스레드 수. 여럿이면 open3d 0.20이 가끔 죽는다 (43번 POISSON_THREADS)
+PR_SET_PDEATHSIG = 1           # 리눅스 prctl: 부모가 죽으면 이 프로세스에 신호를 보내라
 
 MODEL_CONFIG = m34.MODEL_CONFIG.replace("scene.sdf", "model.sdf").replace("34_export.py", "38_tiles.py")
 FLOOR_BAND = 0.15          # 바닥 높이를 재는 점의 높이 상한 [m]
@@ -388,6 +400,98 @@ def _dist(points, mesh):
     return scene.compute_distance(o3d.core.Tensor(points, dtype=o3d.core.float32)).numpy()
 
 
+MESH_PARTS = dict(vertices=o3d.utility.Vector3dVector, triangles=o3d.utility.Vector3iVector, vertex_normals=o3d.utility.Vector3dVector,
+                  triangle_normals=o3d.utility.Vector3dVector, vertex_colors=o3d.utility.Vector3dVector)
+
+
+def _pack(mesh):
+    """메시를 프로세스 사이로 보낼 수 있는 배열로 푼다 (open3d 메시는 직렬화가 안 된다)."""
+    return {part: np.asarray(getattr(mesh, part)) for part in MESH_PARTS}
+
+
+def _unpack(parts):
+    mesh = o3d.geometry.TriangleMesh()
+    for part, vector in MESH_PARTS.items():
+        setattr(mesh, part, vector(parts[part]))
+    return mesh
+
+
+def _tile_worker(conn, build, tile, parent):
+    """일꾼 프로세스: 타일 하나를 만들어 (출력, 오류, 보고 항목, 보기용, 충돌용)을 보낸다. 출력은 모아 보내 다른 타일과 섞이지 않게 한다."""
+    if sys.platform.startswith("linux"):   # 부르는 쪽이 38번만 강제로 끝내도 일꾼이 남아 돌지 않게 한다
+        ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+        if os.getppid() != parent:         # 위 설정보다 먼저 부모가 죽었다
+            os._exit(1)
+    o3d.utility.random.seed(0)             # 타일마다 다시 고정: 어느 순서로 돌아도 같은 점을 뽑는다
+    text, result = io.StringIO(), (None, None, None)
+    try:
+        with contextlib.redirect_stdout(text):
+            entry, visual, collision = build(tile, PARALLEL_POISSON_THREADS)
+        error, result = None, (entry, _pack(visual), _pack(collision))
+    except Exception as e:
+        traceback.print_exc()
+        error = " ".join(f"{type(e).__name__}: {e}".split())
+    conn.send((text.getvalue(), error, *result))
+    conn.close()
+
+
+def _exit_reason(code):
+    if code >= 0:
+        return f"종료 코드 {code}"
+    try:
+        return signal.Signals(-code).name
+    except ValueError:
+        return f"신호 {-code}"
+
+
+def build_parallel(todo, build, workers):
+    """타일을 한 번에 workers개까지, 타일마다 프로세스 하나로 만든다. build(타일, Poisson 스레드 수) → (보고 항목, 보기용, 충돌용)
+    의 결과를 todo 순서로 돌려준다. 출력은 타일이 끝날 때 한꺼번에 낸다.
+
+    일꾼은 fork로 띄워 점군을 복사 없이 같이 본다. 하나라도 실패하거나 죽으면 (메모리 부족, 세그폴트) 나머지를 내리고 바로 끝낸다.
+    multiprocessing.Pool 은 일꾼이 죽으면 끝없이 기다리고, ProcessPoolExecutor 는 어느 타일이 죽었는지 알려 주지 않아서 쓰지 않는다."""
+    ctx = mp.get_context("fork")
+    waiting, running, done = list(todo), {}, {}   # running: {연결: (타일, 프로세스)}
+    try:
+        while waiting or running:
+            while waiting and len(running) < workers:
+                tile = waiting.pop(0)
+                conn, child = ctx.Pipe(duplex=False)
+                sys.stdout.flush()   # 안 비우면 일꾼이 버퍼에 남은 글을 한 번 더 낸다
+                proc = ctx.Process(target=_tile_worker, args=(child, build, tile, os.getpid()))
+                proc.start()
+                child.close()        # 쓰는 쪽을 일꾼만 갖게 해야, 일꾼이 죽었을 때 읽는 쪽이 끝을 안다
+                running[conn] = (tile, proc)
+            for conn in mp.connection.wait(list(running)):
+                tile, proc = running[conn]
+                try:
+                    text, error, entry, visual, collision = conn.recv()
+                except EOFError:     # 결과를 보내지 못하고 죽었다
+                    proc.join()
+                    sys.exit(f"타일 {tile['name']} 의 일꾼이 죽었다 ({_exit_reason(proc.exitcode)})")
+                print(text, end="", flush=True)
+                if error:
+                    sys.exit(f"타일 {tile['name']} 을 만들지 못했다: {error}")
+                proc.join()
+                conn.close()
+                del running[conn]
+                done[tile["name"]] = (entry, _unpack(visual), _unpack(collision))
+                print(f"[동시] 타일 {len(done)}/{len(todo)}개 끝", flush=True)
+    finally:
+        for _, proc in running.values():
+            proc.kill()
+        for _, proc in running.values():
+            proc.join()
+    return [done[t["name"]] for t in todo]
+
+
+def positive_int(text):
+    n = int(text)
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"1 이상이어야 한다: {text}")
+    return n
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("name", help="data/ 아래 폴더 이름 (32번까지 마친 것)")
@@ -397,6 +501,9 @@ def main():
     parser.add_argument("--depth", type=int, help="Poisson depth (기본: 칸 크기가 voxel에 가장 가깝게 자동)")
     parser.add_argument("--gt", help="정답 점 파일 (있으면 타일을 합친 보기용 메시의 정확도·완성도를 33번과 같게 잼)")
     parser.add_argument("--only", help="이 타일만 만든다 (쉼표로 여러 개). 시험용")
+    parser.add_argument("--tile-workers", type=positive_int, default=1,
+                        help="동시에 만들 타일 수 (기본 1 = 차례로). 2 이상이면 타일마다 프로세스를 하나 띄우고 Poisson은 스레드 하나로 돌린다. "
+                             "타일 하나가 메모리를 몇 GB 쓰므로 남은 메모리에 맞춘다. fork가 있는 OS (리눅스)에서만 된다")
     parser.add_argument("--out", help="출력 폴더 (기본: data/<이름>/tiles)")
     parser.add_argument("--visual-total", type=int, help="타일 전체의 보기용 삼각형 목표. 타일 면적에 비례해 나눈다 (예: 단일 파일과 같게 1000000)")
     parser.add_argument("--collision-total", type=int, help="타일 전체의 충돌용 삼각형 상한. 타일 면적에 비례해 나눈다 (예: 100000)")
@@ -413,6 +520,8 @@ def main():
                         help="타일마다 바닥 받침 상자(floor_support)를 넣는다. 기본은 뺀다: 받침 아랫면을 바닥으로 읽는 도구는 월드를 올려서 로봇이 못 걷는다")
     parser.add_argument("--texture-px", type=int, default=TEXTURE_PX, help=f"타일 텍스처 한 변 목표 [px] (기본 {TEXTURE_PX}). 전체 픽셀을 단일 파일과 맞추려면 4096 / 타일 수의 제곱근")
     args = parser.parse_args()
+    if args.tile_workers > 1 and "fork" not in mp.get_all_start_methods():
+        parser.error("--tile-workers 2 이상은 fork가 있는 OS에서만 된다")
     o3d.utility.random.seed(0)   # 면 위에서 점을 뽑는 계산이 무작위라서, 같은 입력이면 표와 삼각형 수 선택이 같게 고정
     m34.TEXTURE_MAX = args.texture_px
 
@@ -440,7 +549,9 @@ def main():
     share = lambda total, name: int(total * area[name] / sum(area.values()))   # 타일 몫 (면적 비례)
     meshes, report = {}, dict(tiles=[], seams=[])
     t_all = time.time()
-    for t in todo:
+
+    def build_tile(t, n_threads=-1):
+        """타일 하나를 만들어 파일로 쓰고 (보고 항목, 보기용 메시, 충돌용 메시)를 돌려준다."""
         t0 = time.time()
         b = t["bounds"]
         print(f"\n===== {t['name']} =====")
@@ -450,7 +561,7 @@ def main():
         # 바닥 구멍 검사에 쓸 점: 경계 칸이 반쯤 타일 밖으로 나가 구멍으로 잘못 세이지 않게 안쪽만
         P_floor = P[in_bounds(P, [b[0] + m34.FLOOR_CELL, b[1] + m34.FLOOR_CELL, b[2] - m34.FLOOR_CELL, b[3] - m34.FLOOR_CELL])]
 
-        raw, depth, cell = poisson_trim(ext, voxel, args.depth, args.density_quantile)
+        raw, depth, cell = poisson_trim(ext, voxel, args.depth, args.density_quantile, n_threads)
         print(f"[재구성] 점 {len(P_ext):,}개 (타일 안 {len(pts_tile):,}개), depth {depth} (칸 {cell * 100:.1f} cm): "
               f"삼각형 {len(raw.triangles):,}개 ({time.time() - t0:.0f}초)")
         mesh, rep = m34.clean(raw, P_ext, voxel)
@@ -489,11 +600,20 @@ def main():
             print(f"[바닥 받침] 타일 전체 크기 상자, 윗면 z = {floor_z:+.3f} m (바닥 점 높이의 {FLOOR_PCT}% 지점)")
         size, sizes = write_tile(out / "models" / t["name"], t, visual, collision, floor_z)
         print(f"[내보내기] 텍스처 {size} x {size} px, 파일 " + ", ".join(f"{k} {v:.1f} MB" for k, v in sorted(sizes.items())))
-        meshes[t["name"]] = dict(visual=visual, collision=collision)
-        report["tiles"].append(dict(name=t["name"], bounds=b, visual_triangles=len(visual.triangles),
-                                    collision_triangles=len(collision.triangles), texture_px=size, floor_support_z=floor_z,
-                                    visual_ok=v_ok, collision_ok=c_ok, mb=sizes, seconds=round(time.time() - t0)))
+        entry = dict(name=t["name"], bounds=b, visual_triangles=len(visual.triangles),
+                     collision_triangles=len(collision.triangles), texture_px=size, floor_support_z=floor_z,
+                     visual_ok=v_ok, collision_ok=c_ok, mb=sizes, seconds=round(time.time() - t0))
         print(f"  ({time.time() - t0:.0f}초)")
+        return entry, visual, collision
+
+    if args.tile_workers > 1:
+        print(f"[동시] 타일 {len(todo)}개를 한 번에 {args.tile_workers}개까지 만든다 (Poisson 스레드 {PARALLEL_POISSON_THREADS}개씩)")
+        built = build_parallel(todo, build_tile, args.tile_workers)
+    else:
+        built = [build_tile(t) for t in todo]
+    for entry, visual, collision in built:
+        meshes[entry["name"]] = dict(visual=visual, collision=collision)
+        report["tiles"].append(entry)
 
     # 이음매 확인
     if len(meshes) > 1:
