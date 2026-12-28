@@ -64,6 +64,7 @@ ARGS = {   # 설정 키 → (스크립트, 그 값이 가는 인자)
     ("tiles", "visual_total"): ("38_tiles.py", "--visual-total"),
     ("tiles", "collision_total"): ("38_tiles.py", "--collision-total"),
     ("world", "gazebo"): ("38_tiles.py", "--gz"),
+    ("run", "tile_workers"): ("38_tiles.py", "--tile-workers"),
 }
 FLAGS = {   # 켜고 끄는 설정 키 → (스크립트, 깃발, 깃발을 줄 때의 설정 값)
     ("tiles", "floor_patch"): ("38_tiles.py", "--no-floor-patch", False),
@@ -102,7 +103,7 @@ def script_arguments(path):
 def test_config_keys_all_have_a_place():
     """설정 키마다 가는 자리가 있다 (스크립트 인자이거나, 껍데기가 직접 읽는 키)."""
     own = {("objects", "enabled"), ("objects", "method"), ("libraries", "tangent"), ("libraries", "simplify"),
-           ("libraries", "meshfix"), ("gpu", "python"), ("run", "tile_workers"), ("validation", "budget")}
+           ("libraries", "meshfix"), ("gpu", "python"), ("validation", "budget")}
     keys = {(section, key) for section, entries in config.SPEC.items() for key in entries}
     assert keys == set(ARGS) | set(FLAGS) | own
 
@@ -168,7 +169,8 @@ def test_density_quantile_follows_objects():
     ({"schema": config.SCHEMA, "objects": {"enabled": True}}, "gpu.python"),
     ({"schema": config.SCHEMA, "world": {"gazebo": "garden"}}, "world.gazebo"),
     ({"schema": config.SCHEMA, "libraries": {"tangent": "geogram"}}, "libraries.tangent"),
-    ({"schema": config.SCHEMA, "run": {"tile_workers": 4}}, "run.tile_workers"),
+    ({"schema": config.SCHEMA, "run": {"tile_workers": 0}}, "run.tile_workers"),
+    ({"schema": config.SCHEMA, "run": {"tile_workers": 2.0}}, "run.tile_workers"),
     ({"schema": config.SCHEMA, "run": {"tile_workers": True}}, "run.tile_workers"),
     ({"schema": config.SCHEMA, "gpu": {"python": ""}}, "gpu.python"),
     ({"schema": config.SCHEMA, "validation": {"budget": "ignore"}}, "validation.budget"),
@@ -313,7 +315,18 @@ def test_scripts_run_in_order_with_default_arguments(repo):
     assert repo.argv("31") == [str(repo.input), "--name", "room", "--no-view", "--voxel", "0.02", "--up=z", "--scale", "1.0"]
     assert repo.argv("32") == ["room", "--no-view", "--sensor-height", "2.0", "--scene", "auto", "--final", "auto"]
     assert repo.argv("38") == ["room", "--gz", "fortress", "--tile-size", "15.0", "--overlap", "1.0", "--texture-px", "4096",
-                               "--density-quantile", "0.05"]
+                               "--density-quantile", "0.05", "--tile-workers", "1"]
+
+
+def test_tiles_built_at_once_count_up_as_they_finish(repo):
+    """run.tile_workers 가 38번에 가고, 동시에 만들 때는 끝난 타일 수로 진행을 센다."""
+    proc = repo.run(repo.config(tiles={"grid": "3x1"}, run={"tile_workers": 2}))
+    assert proc.returncode == 0, proc.stderr
+    assert has(repo.argv("38"), "--tile-workers", "2")
+    lines = [line for line in progress(proc) if line["stage"] == "tiles" and "total" in line]
+    assert [(line["done"], line["total"]) for line in lines] == [(0, 3), (1, 3), (2, 3), (3, 3)]
+    r = repo.result()
+    assert r["config"]["run"] == {"tile_workers": 2} and r["world"]["tiles"] == 3
 
 
 def test_scripts_get_config_values(repo):

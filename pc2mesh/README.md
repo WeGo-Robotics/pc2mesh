@@ -59,9 +59,11 @@ python -m pc2mesh check --config <설정.json>
 | `validation` | `budget` (`warn`, `error`). 예산을 넘은 묶음을 경고로 둘지 실패로 할지 |
 | `libraries` | `tangent` `simplify` `meshfix` (지금은 `open3d` 만) |
 | `gpu` | `python` (torch·CUDA 가 있는 파이썬. 비우면 보이는 센서 찾기를 CPU 로 한다) |
-| `run` | `tile_workers` (지금은 1 만) |
+| `run` | `tile_workers` (동시에 만들 타일 수. 기본 1 = 차례로) |
 
 `tiles.density_quantile` 을 비우면 물체를 뺄 때 0.01, 아니면 0.05 다. `result.json` 의 `config` 에는 정해진 값이 남는다. `objects.method` 가 `sam3` 이면 `gpu.python` 이 있어야 한다.
+
+`run.tile_workers` 는 38번의 `--tile-workers` 로 간다. 상한이 없으니 남은 메모리에 맞춘다: 15 m 타일 4개인 사무실 스캔에서 타일 하나가 최대 약 3.8 GB 를 썼다.
 
 ### result.json
 
@@ -113,7 +115,7 @@ python -m pc2mesh check --config <설정.json>
 
 ## 아직 하지 않는 것
 
-- 계산은 그대로다. 빨라지지 않는다. `libraries` 는 `open3d`, `run.tile_workers` 는 1 만 받는다.
+- 계산은 그대로다. 기본 설정으로는 빨라지지 않는다 (`run.tile_workers` 를 2 이상으로 주면 38번이 빨라진다). `libraries` 는 `open3d` 만 받는다.
 - 스크립트 머리의 상수 (`LOS_CANDIDATES` 같은 것)는 설정으로 바꿀 수 없다. 스크립트를 고쳐야 넘길 수 있다.
 - 단계 안의 진행 (타일, 물체, SAM 3 그림 수)은 스크립트의 출력 글에서 읽는다. 글이 바뀌면 단계 안의 진행만 안 나온다.
 - 앞선 run 의 중간 결과를 다시 쓰지 않는다 (`state` 의 `cached` 는 아직 없다).

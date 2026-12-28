@@ -486,25 +486,30 @@ def _name_world(sdf, made, wanted):
 def stage_tiles(r):
     c = r.cfg["tiles"]
     argv = r.command(SCRIPTS["tiles"], r.name, "--gz", r.cfg["world"]["gazebo"], "--tile-size", _num(c["tile_size"]),
-                  "--overlap", _num(c["overlap"]), "--texture-px", str(c["texture_px"]), "--density-quantile", _num(c["density_quantile"]))
+                  "--overlap", _num(c["overlap"]), "--texture-px", str(c["texture_px"]), "--density-quantile", _num(c["density_quantile"]),
+                  "--tile-workers", str(r.cfg["run"]["tile_workers"]))
     for key, flag in (("grid", "--grid"), ("depth", "--depth"), ("visual_total", "--visual-total"), ("collision_total", "--collision-total")):
         if c[key] is not None:
             argv += [flag, str(c[key])]
     argv += ["--with-objects"] * r.cfg["objects"]["enabled"] + ["--no-floor-patch"] * (not c["floor_patch"])
     argv += ["--no-wall-skirt"] * (not c["wall_skirt"]) + ["--floor-support"] * c["floor_support"]
 
-    state = dict(total=0, started=0)
+    state = dict(total=0, started=0, finished=0)
     todo, header = re.compile(r"\(만들 것 (\d+)개\)"), re.compile(r"^===== \S+ =====$")
+    at_once, finished = r.cfg["run"]["tile_workers"] > 1, re.compile(r"^\[동시\] 타일 (\d+)/\d+개 끝$")
 
     def on_line(line):
         m = todo.search(line)
         if m:
             state["total"] = int(m[1])
-        elif state["total"] and header.match(line):   # 타일 머리 줄이 나오면 앞 타일이 끝난 것이다
+        elif at_once and state["total"] and (m := finished.match(line)):   # 동시에 만들면 머리 줄이 타일이 끝날 때 나온다
+            state["finished"] = int(m[1])
+        elif not at_once and state["total"] and header.match(line):   # 타일 머리 줄이 나오면 앞 타일이 끝난 것이다
             state["started"] += 1
+            state["finished"] = state["started"] - 1
         else:
             return
-        r.progress.emit("tiles", max(state["started"] - 1, 0), state["total"])
+        r.progress.emit("tiles", state["finished"], state["total"])
 
     r.script("tiles", argv, on_line=on_line)
     made = r.folder / "tiles"
