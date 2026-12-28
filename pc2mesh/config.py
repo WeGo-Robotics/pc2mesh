@@ -68,7 +68,7 @@ SPEC = {
         "python": (None, "text?", "PC2MESH_GPU_PYTHON, 플랫폼의 PATROL_SAM3_PYTHON"),
     },
     "run": {
-        "tile_workers": (1, (1,), "없음 (38번은 타일을 차례로 만든다. 아직 1 만 된다)"),
+        "tile_workers": (1, "count", "38번 --tile-workers (동시에 만들 타일 수. 남은 메모리에 맞춘다)"),
     },
 }
 DENSITY_QUANTILE = 0.05           # 33번의 DENSITY_QUANTILE (38번도 인자가 없으면 이 값을 쓴다)

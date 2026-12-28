@@ -31,6 +31,7 @@ ap.add_argument("--gz", choices=["fortress", "harmonic"], default="fortress")
 ap.add_argument("--with-objects", action="store_true")
 ap.add_argument("--floor-support", action="store_true")
 ap.add_argument("--texture-px", type=int, default=4096)
+ap.add_argument("--tile-workers", type=int, default=1)
 a = ap.parse_args()
 folder = DATA_DIR / a.name
 nx = int(a.grid.split("x")[0]) if a.grid else 2
@@ -47,9 +48,11 @@ if a.with_objects:
     objects = [(o["name"], tuple(o["pose"][:2])) for o in json.loads((folder / "objects" / "objects.json").read_text())["objects"]]
 out = folder / "tiles"
 shutil.rmtree(out, ignore_errors=True)
-for n in names:
+for i, n in enumerate(names if a.tile_workers == 1 else reversed(names), 1):   # 동시에 만들면 끝난 차례로 나온다
     print(f"\n===== {n} =====")
     print("  (0초)")
+    if a.tile_workers > 1:
+        print(f"[동시] 타일 {i}/{nx}개 끝")
 _bundle.write_world(out, tiles, objects, name=f"{a.name}_world", models=models)
 rows = [dict(name=n, bounds=list(b), visual_triangles=2, collision_triangles=collision if i == 0 else 2, texture_px=a.texture_px,
              visual_ok=not (i == 0 and os.environ.get("FAKE_VISUAL_FIT") == "0"), collision_ok=True, seconds=0)
