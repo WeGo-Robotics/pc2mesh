@@ -1,10 +1,12 @@
 """여러 스크립트에서 같이 쓰는 작은 함수와 경로."""
+import os
 from pathlib import Path
 
 import numpy as np
 import open3d as o3d
 
-DATA_DIR = Path(__file__).parent / "data"
+# 스크립트가 읽고 쓰는 곳. pc2mesh run 이 스크립트를 부를 때만 PC2MESH_DATA_DIR 로 작업 폴더를 준다. 손으로 돌리면 저장소의 data/ 다
+DATA_DIR = Path(os.environ.get("PC2MESH_DATA_DIR") or Path(__file__).parent / "data")
 
 
 def orient_toward_viewpoints(pcd, viewpoints, chunk=50_000):
