@@ -13,6 +13,8 @@
      (바닥 점을 물체에 같이 넣고 Poisson 을 돌리면 바닥의 위쪽 법선이 다리 속을 '바깥'이라고 해서 막이 생긴다)
   4) 줄이기: 보기용은 면적 x VISUAL_DENSITY 개 (38번과 같은 밀도, 최소 VISUAL_MIN 개). 충돌용은 34번처럼 줄이되
      벗어난 거리 95% 가 COLLISION_TOL 이하인 가장 작은 것 (작은 물체라 34번의 2 cm 보다 엄격하게).
+     --texture-color scan 이면 38번처럼 원본 점의 색을 텍스처에 칠하고, 보기용은 SCAN_DENSITIES 를 따라 모양이 SCAN_VISUAL_TOL 안에 드는
+     가장 적은 것으로 줄인다.
   5) 모델 폴더: 물체 바닥 중심(xy 범위의 가운데, z = 0)이 모델 원점이다. 메시는 그 원점 기준 좌표이고, 월드에서는
      <include> 의 <pose> 가 원점을 놓을 자리를 정한다. 회전(yaw)은 0 이다 (물체 방향은 아직 안 찾는다).
      38번 write_tile 을 그대로 써서 폴더 구성(visual.obj/mtl, 고유 이름의 텍스처, collision.obj, model.config, model.sdf)이
@@ -52,7 +54,7 @@ import time
 import numpy as np
 import open3d as o3d
 
-from common import DATA_DIR
+from common import DATA_DIR, load_color_cloud
 
 # 파일 이름이 숫자로 시작해서 import 문 대신 씀
 m34 = importlib.import_module("34_export")
@@ -66,6 +68,8 @@ MIN_PIECE = 20               # 정리: 삼각형이 이보다 적은 떠 있는 
 FLOOR_BAND = m34.FLOOR_BAND  # 42번이 바닥으로 뺀 높이 [m]
 FOOT_BLEND = 0.10            # 발 늘이기: 바닥 위 FLOOR_BAND 에서 여기까지(이만큼 위까지) 늘려 바닥에 닿게 한다 [m]
 VISUAL_DENSITY = m38.VISUAL_DENSITY   # 보기용 삼각형 / 면적 [개/m²]
+SCAN_DENSITIES = (VISUAL_DENSITY // 4, VISUAL_DENSITY // 2)   # --texture-color scan 일 때 먼저 볼 보기용 밀도 [개/m²]. 다 안 되면 VISUAL_DENSITY
+SCAN_VISUAL_TOL = 0.003      # 그때의 기준: VISUAL_DENSITY 로 줄인 메시에서 벗어난 거리 95% 가 이 이하 [m]
 VISUAL_MIN = 300             # 보기용 삼각형 하한
 COLLISION_MAX = 30_000       # 충돌용 삼각형 상한
 COLLISION_LADDER = (10_000, 3_000, 1_000, 300, 100)   # 충돌용으로 줄여 볼 삼각형 수
@@ -90,6 +94,27 @@ def extend_feet(mesh):
     return out
 
 
+def before_feet(V):
+    """extend_feet 의 반대: 늘인 메시의 꼭짓점이 늘이기 전에 있던 자리. 그 자리에서 원본 점의 색을 찾는다."""
+    out, z = np.array(V), np.asarray(V)[:, 2]
+    stretched = z < FLOOR_BAND + FOOT_BLEND
+    out[stretched, 2] = FLOOR_BAND + z[stretched] / (1 + FLOOR_BAND / FOOT_BLEND)
+    return out
+
+
+def pick_scan_visual(visual, area):
+    """원본 점 색을 칠할 보기용: SCAN_DENSITIES 중 모양이 SCAN_VISUAL_TOL 안에 드는 가장 적은 것. 없으면 받은 그대로."""
+    samples = np.asarray(visual.vertices)[np.asarray(visual.triangles)].mean(axis=1)   # 무작위로 뽑으면 다음 물체의 충돌용이 달라진다
+    for density in SCAN_DENSITIES:
+        n = max(int(area * density), VISUAL_MIN)
+        if n >= len(visual.triangles):
+            continue
+        cand = m34.decimate(visual, n)
+        if len(cand.triangles) and m34.deviation(samples, cand)[1] <= SCAN_VISUAL_TOL:
+            return cand
+    return visual
+
+
 def pick_collision(mesh):
     """충돌용: 정리한 메시를 COLLISION_MAX 로 맞추고, 래더를 따라 줄이다가 벗어난 거리 95% 가 COLLISION_TOL 을 넘기 직전의 것."""
     best = m34.decimate(mesh, COLLISION_MAX)
@@ -104,7 +129,7 @@ def pick_collision(mesh):
     return best
 
 
-def build_model(pcd, voxel, standing):
+def build_model(pcd, voxel, standing, scan_color=False):
     """점 묶음 하나로 (보기용, 충돌용, 정리한 메시, 보고) 를 월드 좌표로 만든다. 메시가 비면 None."""
     raw, depth, _ = m38.poisson_trim(pcd, voxel, n_threads=POISSON_THREADS)
     mesh, _ = m34.clean(raw, np.asarray(pcd.points), voxel, min_piece=MIN_PIECE)
@@ -115,6 +140,8 @@ def build_model(pcd, voxel, standing):
     n_visual = int(np.clip(mesh.get_surface_area() * VISUAL_DENSITY, VISUAL_MIN, len(mesh.triangles)))
     visual = m34.decimate(mesh, n_visual)
     collision = pick_collision(mesh)
+    if scan_color:
+        visual = pick_scan_visual(visual, mesh.get_surface_area())
     return visual, collision, mesh, dict(depth=depth, cleaned=len(mesh.triangles))
 
 
@@ -146,6 +173,8 @@ def main():
     parser.add_argument("name", help="data/<이름>/ (42번까지 마친 것)")
     parser.add_argument("--min-points", type=int, default=MODEL_MIN_POINTS,
                         help=f"점이 이보다 적은 덩어리는 모델로 만들지 않는다 (기본 {MODEL_MIN_POINTS})")
+    parser.add_argument("--texture-color", choices=["vertex", "scan"], default="vertex",
+                        help="텍스처 색: vertex = 꼭짓점 색을 섞음, scan = 원본 점의 색 (31번 --color-cloud 가 있어야 한다. 삼각형도 줄어든다)")
     parser.add_argument("--score-synth", action="store_true", help="합성 방(synth_clutter)이면 정답 물체 메시와 비교")
     args = parser.parse_args()
     o3d.utility.random.seed(0)   # 면 위에서 점을 뽑는 계산이 무작위라서, 같은 입력이면 같은 결과가 나오게 고정
@@ -155,6 +184,7 @@ def main():
     voxel = json.loads((folder / "inspect.json").read_text())["voxel"]
     pcd = o3d.io.read_point_cloud(str(folder / "normals.ply"))
     P = np.asarray(pcd.points)
+    scan = load_color_cloud(folder) if args.texture_color == "scan" else None
     labels = np.load(folder / "objects.npz")["labels"]
     objects = json.loads((folder / "objects.json").read_text())["objects"]
     out = folder / "objects"
@@ -173,7 +203,7 @@ def main():
         k = o["id"]
         name = f"{OBJ_PREFIX}_{k:03d}"
         sel = np.flatnonzero(labels == k)
-        built = build_model(pcd.select_by_index(sel), voxel, o["kind"] == "standing")
+        built = build_model(pcd.select_by_index(sel), voxel, o["kind"] == "standing", scan is not None)
         if built is None:
             print(f"  {name}: 메시가 비었다. 구조물에 남긴다")
             continue
@@ -181,8 +211,13 @@ def main():
         lo, hi = np.asarray(cleaned.vertices).min(axis=0), np.asarray(cleaned.vertices).max(axis=0)
         origin = np.array([(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, 0.0])
         tile = dict(name=name, bounds=[float(lo[0]), float(lo[1]), float(hi[0]), float(hi[1])])
+        color = {}
+        if scan is not None:   # 색은 옮기고 늘이기 전 자리에서 찾는다
+            at = np.asarray(visual.vertices)
+            at = before_feet(at) if o["kind"] == "standing" else at
+            color = dict(scan=m34.near_scan(scan, at.min(axis=0), at.max(axis=0)), at=at)
         size_px, sizes = m38.write_tile(out / "models" / name, tile, to_local(visual, origin), to_local(collision, origin),
-                                        config=CONFIG)
+                                        config=CONFIG, **color)
         row = dict(name=name, id=k, pose=[round(float(v), 4) for v in origin] + [0.0, 0.0, 0.0], kind=o["kind"],
                    size=[round(float(v), 3) for v in hi - lo], points=o["points"],
                    visual_triangles=len(visual.triangles), collision_triangles=len(collision.triangles), texture_px=size_px)
