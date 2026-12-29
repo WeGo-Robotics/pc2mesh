@@ -61,6 +61,7 @@ ARGS = {   # 설정 키 → (스크립트, 그 값이 가는 인자)
     ("tiles", "depth"): ("38_tiles.py", "--depth"),
     ("tiles", "density_quantile"): ("38_tiles.py", "--density-quantile"),
     ("tiles", "texture_px"): ("38_tiles.py", "--texture-px"),
+    ("tiles", "texture_color"): ("38_tiles.py", "--texture-color"),
     ("tiles", "visual_total"): ("38_tiles.py", "--visual-total"),
     ("tiles", "collision_total"): ("38_tiles.py", "--collision-total"),
     ("world", "gazebo"): ("38_tiles.py", "--gz"),
@@ -355,6 +356,15 @@ def test_scripts_get_config_values(repo):
     assert (repo.out / "world" / "objects.json").is_file()
     lines = [line for line in progress(proc) if line["stage"] == "objects" and "total" in line]
     assert [(line["done"], line["total"]) for line in lines] == [(0, 2), (1, 2), (2, 2)]
+
+
+def test_scan_texture_color_reaches_every_script_that_needs_it(repo):
+    """tiles.texture_color 하나로 31번 (색 점군 저장), 43번, 38번이 같이 켜진다."""
+    objects = {"enabled": True, "method": "geometry"}
+    proc = repo.run(repo.config(objects=objects, tiles={"texture_color": "scan"}))
+    assert proc.returncode == 0, proc.stderr
+    assert "--color-cloud" in repo.argv("31")
+    assert has(repo.argv("43"), "--texture-color", "scan") and has(repo.argv("38"), "--texture-color", "scan")
 
 
 def test_input_name_becomes_a_safe_folder_name(repo):

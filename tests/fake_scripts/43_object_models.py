@@ -11,6 +11,7 @@ _fake.begin("43")
 ap = argparse.ArgumentParser()
 ap.add_argument("name")
 ap.add_argument("--min-points", type=int, default=300)
+ap.add_argument("--texture-color", choices=["vertex", "scan"], default="vertex")
 a = ap.parse_args()
 folder = DATA_DIR / a.name
 objects = json.loads((folder / "objects.json").read_text())["objects"]

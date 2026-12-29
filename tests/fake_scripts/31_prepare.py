@@ -13,6 +13,7 @@ ap.add_argument("--name")
 ap.add_argument("--up", default="z")
 ap.add_argument("--scale", type=float, default=1.0)
 ap.add_argument("--voxel", type=float, default=0.02)
+ap.add_argument("--color-cloud", action="store_true")
 ap.add_argument("--no-view", action="store_true")
 a = ap.parse_args()
 folder = DATA_DIR / a.name

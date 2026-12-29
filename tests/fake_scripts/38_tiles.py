@@ -32,6 +32,7 @@ ap.add_argument("--with-objects", action="store_true")
 ap.add_argument("--floor-support", action="store_true")
 ap.add_argument("--texture-px", type=int, default=4096)
 ap.add_argument("--tile-workers", type=int, default=1)
+ap.add_argument("--texture-color", choices=["vertex", "scan"], default="vertex")
 a = ap.parse_args()
 folder = DATA_DIR / a.name
 nx = int(a.grid.split("x")[0]) if a.grid else 2
