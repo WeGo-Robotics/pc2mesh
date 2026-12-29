@@ -46,6 +46,8 @@
      주의: Open3D의 obj 저장은 텍스처 png를 위아래 뒤집어 쓴다 (Open3D 자신의 읽기 함수와만 맞는다).
      그래서 저장한 뒤 png를 표준 규칙(v = 0이 이미지 아래)에 맞게 다시 덮어쓴다. 그 결과 Gazebo, PyBullet에서는
      맞게 보이고 Open3D 뷰어에서는 엉뚱하게 보인다 (obj를 직접 읽어 텍스처 색과 꼭짓점 색을 숫자로 비교해 확인).
+     bake_texture에 원본 점군(scan)을 주면 꼭짓점 색을 섞는 대신 픽셀마다 가까운 원본 점의 색을 칠한다 (꼭짓점보다 촘촘한 무늬가 남는다).
+     38·43번이 --texture-color scan 일 때 쓴다. 이 스크립트 자신은 꼭짓점 색으로 굽는다.
   5) 내보내기 (data/<이름>/export/)
      visual.obj + visual.mtl + visual_0.png (텍스처), visual.glb (꼭짓점 색), collision.obj
      scene.urdf: PyBullet, Isaac Sim(URDF importer) 등. 바닥에 고정된 링크 하나 (질량 0 = 움직이지 않음)
@@ -101,6 +103,10 @@ WALL_CELL = 0.10           # 벽 치마: 벽을 펼친 칸 크기 [m]
 SKIRT_MAX = 1.0            # 벽 치마: 벽이 처음 나오는 높이가 이 이하일 때만 바닥까지 내린다 [m]. 더 높이 떠 있으면 문 같은 열린 곳으로 보고 둔다
 SKIRT_MIN_RUN = 3          # 벽 치마: 처음 나온 벽 위로 이만큼(칸) 이어져야 벽으로 본다 (떨어진 조각 하나는 벽이 아니다)
 TEXTURE_MAX = 4096         # 텍스처 이미지 한 변의 목표 최대 [px]. 삼각형 칸은 4~16 px (삼각형이 많으면 작아짐)
+COLOR_NEIGHBORS = 4        # 원본 점 색: 픽셀마다 가장 가까운 점 이만큼의 색을 섞는다
+COLOR_RADIUS = 0.02        # 원본 점 색: 가장 가까운 점이 이보다 멀면 (벽 치마처럼 스캔이 못 본 면) 꼭짓점 색을 쓴다 [m]
+COLOR_BLUR = 0.002         # 원본 점 색: 거리 무게 1 / (거리² + 이 값²). 점과 겹친 픽셀에서 0으로 나누지 않게 한다 [m]
+COLOR_CHUNK = 2_000_000    # 원본 점 색: 한 번에 찾는 픽셀 수 (메모리를 덜 쓰려고 나눈다)
 
 
 def clean(mesh, P, voxel, min_piece=MIN_PIECE):
@@ -478,11 +484,48 @@ def morton_cell(k, levels):
     return col, row
 
 
-def bake_texture(mesh):
+def scan_index(scan):
+    """원본 점 (위치 (n, 3) [m], 색 (n, 3) uint8) → (가까운 점 찾기, 점 색). 점이 없거나 색과 수가 다르면 ValueError."""
+    points, colors = scan
+    if len(points) == 0 or len(points) != len(colors):
+        raise ValueError(f"원본 점과 색의 수가 맞지 않는다 (점 {len(points):,}개, 색 {len(colors):,}개)")
+    search = o3d.core.nns.NearestNeighborSearch(o3d.core.Tensor(np.ascontiguousarray(points, dtype=np.float32)))
+    search.knn_index()
+    return search, colors
+
+
+def near_scan(scan, lo, hi):
+    """원본 점 중 상자 [lo, hi] (축마다 [m]. 앞쪽 축만 줘도 된다)와 그 둘레 COLOR_RADIUS 안의 것. 텍스처를 구울 메시 둘레만 찾게 한다.
+    점은 x 순이어야 한다 (common.load_color_cloud). 물체마다 수천만 점을 다 훑지 않게 x 구간부터 집는다."""
+    points, colors = scan
+    i, j = np.searchsorted(points[:, 0], np.float32([lo[0] - COLOR_RADIUS, hi[0] + COLOR_RADIUS]))
+    points, colors = points[i:j], colors[i:j]
+    keep = np.ones(len(points), bool)
+    for axis, (a, b) in enumerate(zip(lo, hi)):
+        keep &= (points[:, axis] >= a - COLOR_RADIUS) & (points[:, axis] <= b + COLOR_RADIUS)
+    return points[keep], colors[keep]
+
+
+def scan_colors(index, points, fallback):
+    """points (n, 3)마다 가까운 원본 점들의 색을 거리로 무게를 달리해 섞는다. 점이 COLOR_RADIUS 안에 없으면 fallback 색."""
+    search, colors = index
+    k = min(COLOR_NEIGHBORS, len(colors))
+    ids, d2 = search.knn_search(o3d.core.Tensor(points), k)
+    ids, d2 = ids.numpy().reshape(-1, k), d2.numpy().reshape(-1, k)
+    w = 1 / (d2 + COLOR_BLUR ** 2)
+    out = np.einsum("nk,nkc->nc", w / w.sum(axis=1, keepdims=True), colors[ids].astype(np.float32) / 255)
+    far = d2.min(axis=1) > COLOR_RADIUS ** 2
+    out[far] = fallback[far]
+    return out
+
+
+def bake_texture(mesh, scan=None, at=None):
     """4) 삼각형마다 텍스처에 cell x cell px 칸을 하나씩 주고, 칸 안 직각삼각형 (A 왼쪽 위, B 오른쪽 위, C 왼쪽 아래)에
     세 꼭짓점 색을 무게를 달리해 섞어 칠한다. 칸 가장자리 1 px은 여백(가장 가까운 삼각형 색)으로 둔다.
     공간에서 가까운 삼각형을 이미지에서도 가까운 칸에 둔다. GPU는 멀리 있는 면을 그릴 때 텍스처를 작게 줄여(평균 내어)
     쓰는데, 이웃 칸이 엉뚱한 삼각형이면 그 색이 섞여 얼룩이 된다 (Gazebo에서 확인).
+    scan (원본 점의 위치 [m]와 색 uint8)을 주면 픽셀마다 그 자리에서 가까운 점의 색을 칠한다. 꼭짓점 사이의 무늬가 살아난다.
+    at 은 꼭짓점마다 scan 좌표에서의 위치 (메시를 옮기거나 늘인 뒤라면 준다. 없으면 꼭짓점 위치 그대로).
     (텍스처가 붙은 메시, 칸 크기 px, 이미지 한 변 px)를 돌려준다. 이미지 0행이 v = 1 (표준 규칙)."""
     T, C, V = np.asarray(mesh.triangles), np.asarray(mesh.vertex_colors), np.asarray(mesh.vertices)
     levels = int(np.ceil(np.log2(max(np.sqrt(len(T)), 1))))
@@ -499,7 +542,15 @@ def bake_texture(mesh):
     slot[morton_order(V[T].mean(axis=1))] = np.arange(len(T))                # 삼각형 → 몇 번째 칸 (공간 순서)
     col, row = morton_cell(slot, levels)                                      # 그 칸의 이미지 위 자리
     cells = np.zeros((per_row * per_row, cell, cell, 3), np.float32)
-    cells[row * per_row + col] = np.einsum("yxk,nkc->nyxc", w, C[T].astype(np.float32))
+    if scan is None:
+        cells[row * per_row + col] = np.einsum("yxk,nkc->nyxc", w, C[T].astype(np.float32))
+    else:
+        index, where = scan_index(scan), V if at is None else np.asarray(at)
+        step = max(COLOR_CHUNK // cell ** 2, 1)                              # 한 번에 칠할 삼각형 수
+        for i in range(0, len(T), step):
+            t = T[i:i + step]
+            spots, vertex = (np.einsum("yxk,nkc->nyxc", w, A[t].astype(np.float32)).reshape(-1, 3) for A in (where, C))
+            cells[row[i:i + step] * per_row + col[i:i + step]] = scan_colors(index, spots, vertex).reshape(-1, cell, cell, 3)
     img = cells.reshape(per_row, per_row, cell, cell, 3).transpose(0, 2, 1, 3, 4).reshape(size, size, 3)
     # 각 삼각형 꼭짓점의 이미지 위 위치 (px) → UV (u = x / size, v = 1 - y / size)
     x0, y0 = col * cell, row * cell

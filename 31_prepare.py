@@ -18,6 +18,7 @@
      - 부호 방식: 스캔 위치(--sensors)가 있으면 sensor, 없으면 tangent
 
 출력: data/<이름>/prepared.ply, prepared_transform.txt, inspect.json
+      --color-cloud 를 주면 color_cloud.npz (텍스처에 입힐 색. COLOR_VOXEL 로만 솎은 점의 위치와 색)도
 
 실행:
   python 31_prepare.py data/redwood_bedroom/raw/bedroom.ply --name redwood_bedroom
@@ -30,7 +31,7 @@ from pathlib import Path
 import numpy as np
 import open3d as o3d
 
-from common import DATA_DIR, height_colors
+from common import COLOR_CLOUD, DATA_DIR, height_colors
 from loaders import level_floor, load_cloud
 
 # ---- 바꿔볼 만한 파라미터 ----
@@ -41,6 +42,7 @@ AMBIGUOUS_RATIO = 0.3  # λ3 > AMBIGUOUS_RATIO x λ2 이면 법선 방향이 불
 KNEE_TOL = 0.005       # 가장 좋은 나쁨 비율에서 이만큼(0.5%p) 이내면 충분하다고 본다 (합성 데이터 정답으로 맞춘 값)
 BAD_THRESHOLD = 0.025  # 가장 좋은 나쁨 비율도 이보다 크면, 반경으로는 해결되지 않는 영역이 있다고 알린다
 N_QUERY = 50_000       # 진단에 쓸 표본 점 수
+COLOR_VOXEL = 0.004        # --color-cloud: 색 점군을 솎는 크기 [m]. 4096 px 텍스처의 픽셀이 5~10 mm 라서 이보다 촘촘해도 안 보인다
 
 
 def nn_spacing(pcd, n=3000, seed=0):
@@ -69,6 +71,15 @@ def neighborhood_quality(P, radius, seed=0):
     return sparse.mean(), ambiguous.mean(), q, ambiguous | sparse
 
 
+def one_per_cell(P, cell):
+    """cell [m] 칸마다 점 하나씩 남긴 번호. 수천만 점에서 voxel_down_sample 은 메모리를 몇 GB 더 써서, 평균 내지 않고 고르기만 한다."""
+    q = ((P - P.min(axis=0)) / cell).astype(np.int64)
+    n = q.max(axis=0) + 1
+    if float(n[0]) * n[1] * n[2] >= 2 ** 63:
+        raise SystemExit("점군이 너무 넓어 색 점군을 솎을 수 없다 (튀는 점이 있는지 본다)")
+    return np.unique((q[:, 0] * n[1] + q[:, 1]) * n[2] + q[:, 2], return_index=True)[1]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("input", help="포인트클라우드 파일")
@@ -76,6 +87,8 @@ def main():
     parser.add_argument("--up", default="z", help="원본에서 위쪽 축: x, y, z, -x, -y, -z")
     parser.add_argument("--scale", type=float, default=1.0, help="단위 변환 배수 (mm 데이터면 0.001)")
     parser.add_argument("--voxel", type=float, default=0.02, help="다운샘플 크기 [m] = 목표 해상도")
+    parser.add_argument("--color-cloud", action="store_true",
+                        help="텍스처에 입힐 촘촘한 색 점군도 저장한다 (38·43번 --texture-color scan 이 쓴다)")
     parser.add_argument("--sensors", help="스캔 위치 .npy (원본 좌표계, N x 3). 있으면 함께 변환해 저장")
     parser.add_argument("--transform", help="다른 데이터에서 구한 4x4 변환(prepared_transform.txt)을 그대로 씀. "
                                             "같은 좌표계에 정렬된 여러 클라우드를 정답과 같은 좌표로 맞출 때")
@@ -90,6 +103,8 @@ def main():
     # 1) 불러오기 + 좌표 맞추기
     raw = load_cloud(args.input, args.scale)
     print(f"[불러오기] {args.input}: 점 {len(raw.points):,}개, 색 {'있음' if raw.has_colors() else '없음'}")
+    if args.color_cloud and not raw.has_colors():
+        raise SystemExit("색이 없는 점군이라 --color-cloud 를 쓸 수 없다")
     sp_raw = nn_spacing(raw)
     if args.transform:
         T = np.loadtxt(args.transform)
@@ -111,6 +126,17 @@ def main():
     print(f"[다운샘플 {args.voxel * 100:g} cm] 점 {len(P):,}개 | 크기 {size[0]:.2f} x {size[1]:.2f} m, "
           f"높이 {hi[2]:.2f} m (상하위 0.5% 제외)")
     print(f"  이웃 점 간격 중앙값: 원본 {sp_raw[0] * 1000:.1f} mm → 다운샘플 후 {sp[0] * 1000:.1f} mm")
+
+    (out_dir / COLOR_CLOUD).unlink(missing_ok=True)   # 전에 다른 변환으로 만든 것이 남아 쓰이지 않게
+    if args.color_cloud:
+        keep = one_per_cell(np.asarray(leveled.points), COLOR_VOXEL)
+        points = np.asarray(leveled.points)[keep].astype(np.float32)
+        order = np.argsort(points[:, 0], kind="stable")   # x 순: 38·43번이 필요한 구간만 바로 집는다 (34번 near_scan)
+        points, keep = points[order], keep[order]
+        np.savez(out_dir / COLOR_CLOUD, points=points,
+                 colors=np.round(np.asarray(leveled.colors)[keep] * 255).astype(np.uint8))
+        print(f"[색 점군 {COLOR_VOXEL * 1000:g} mm] 점 {len(keep):,}개 → {COLOR_CLOUD} "
+              f"({(out_dir / COLOR_CLOUD).stat().st_size / 2 ** 20:,.0f} MB)")
 
     # 3) 진단
     print(f"\n[법선 반경 진단] 법선 방향이 불확실하거나 이웃이 {MIN_NEIGHBORS}개 미만인 점의 비율 (표본 {min(N_QUERY, len(P)):,}점)")

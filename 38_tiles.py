@@ -20,6 +20,8 @@
      두 타일이 같은 선에서 자르므로 겹치지도 비지도 않는다.
      삼각형 수는 34번처럼 표에서 고른다 (벗어난 거리 95%, 바닥 구멍. 표는 자른 메시로 잰다). 예산이 상한이다.
   4) 텍스처: 타일마다 34번의 칸 나누기로 굽고 JPEG (품질 JPEG_QUALITY)로 저장한다. 메시는 OBJ 그대로.
+     --texture-color scan 이면 꼭짓점 색 대신 원본 점의 색을 픽셀마다 칠한다 (31번 --color-cloud 가 저장한 것). 색이 꼭짓점 수에
+     매이지 않아서 삼각형은 SCAN_VISUAL_MIN 까지 줄인다 (모양이 34번의 VISUAL_TOL 을 못 맞추면 더 많은 것을 고른다)
      파일 이름은 texture_<타일>.jpg: 모델마다 같은 이름(texture.jpg)이면 Gazebo가 텍스처를 섞어 쓴다 (TEXTURE_FILE 참고)
   5) 내보내기: models/<타일>/ 폴더 (visual.obj + visual.mtl + texture_<타일>.jpg (+ 같은 내용의 texture.jpg), collision.obj, model.config, model.sdf),
      model.sdf 에는 충돌 메시만 둔다. 바닥 받침 상자(floor_support: 스캔이 바닥을 못 본 구멍에서 빠지지 않게)는
@@ -60,7 +62,7 @@ from pathlib import Path
 import numpy as np
 import open3d as o3d
 
-from common import DATA_DIR
+from common import DATA_DIR, load_color_cloud
 
 m33 = importlib.import_module("33_reconstruct_eval")  # 파일 이름이 숫자로 시작해서 import 문 대신 씀
 m34 = importlib.import_module("34_export")
@@ -73,6 +75,8 @@ VISUAL_MAX = 1_000_000     # 예산: 타일 하나의 보기용 삼각형
 VISUAL_DENSITY = 4400      # 보기용 최소 밀도 [삼각형/m²]: 예산 100만 개 ÷ (공장 밀도에서 알맞은 타일 15 x 15 m).
                            # 색은 꼭짓점에 실려 있어서 34번의 '10만 개 이상'(4 m² 책상 장면 기준)은 넓은 타일에서 색을 뭉갠다.
                            # 면적당으로 정하면 타일 크기와 상관없이 밀도가 일정하다
+SCAN_VISUAL_MIN = 250_000  # --texture-color scan 일 때 보기용 최소 삼각형. 색을 위해 많이 둘 까닭이 없다. 텍스처 4096 px 에서
+                           # 삼각형 칸이 8 px 이 되는 상한 (512² = 262,144) 보다 조금 적게 (벽 치마 몫). 넘으면 칸이 4 px 로 줄어 색이 거칠다
 COLLISION_MAX = 100_000    # 예산: 타일 하나의 충돌용 삼각형
 TEXTURE_PX = 4096          # 텍스처 한 변 목표 [px] (예산 상한 8192)
 JPEG_QUALITY = 90
@@ -288,16 +292,17 @@ def tile_wall_skirt(collision, visual, walls, bounds):
     return collision, visual, len(sk_col.triangles), info
 
 
-def make_table(mesh_ext, bounds, P_floor, extra=()):
+def make_table(mesh_ext, bounds, P_floor, extra=(), aside=()):
     """34번의 줄이기 표를 타일 단위로: [(자른 메시, 벗어난 거리 95% [m], 바닥 구멍, 표의 삼각형 수)]. 앞 행에서 이어서 줄인다.
     줄이기는 경계 바깥을 포함한 메시에, 표의 값은 경계에서 자른 메시로 센다.
+    aside 도 더 넣을 삼각형 수인데 다음 행은 이 메시에서 잇지 않는다 (넣어도 다른 행이 그대로다. 충돌용이 바뀌지 않게).
     extra 는 표에 더 넣을 삼각형 수 (타일 몫). 표의 삼각형 수는 줄 이름이다. 자른 뒤 실제 개수는 그보다 조금 적을 수 있다 (예산 상한은 실제 개수로 본다)."""
     base = clip_mesh(mesh_ext, bounds)
     samples = np.asarray(base.sample_points_uniformly(m34.N_SAMPLES).points)
     rows = [(base, 0.0, m34.floor_hole_ratio(base, P_floor), len(base.triangles))]
     cur, cur_clip = mesh_ext, base
     print(f"  {'정리 후':>9} ({len(base.triangles):>9,}) | 0.0 mm | 바닥 구멍 {rows[0][2]:.1%}")
-    ladder = sorted({n for n in m34.TABLE_TRIANGLES if n <= VISUAL_MAX} | set(extra), reverse=True)
+    ladder = sorted({n for n in m34.TABLE_TRIANGLES if n <= VISUAL_MAX} | set(extra) | set(aside), reverse=True)
     for n in [n for n in ladder if n < len(base.triangles)]:
         target = int(n * len(cur.triangles) / len(cur_clip.triangles))   # 바깥 몫까지 합친 목표
         for _ in range(3):  # 자른 뒤 n을 넘으면 목표를 낮춰 다시 (예산 상한)
@@ -306,11 +311,12 @@ def make_table(mesh_ext, bounds, P_floor, extra=()):
             if len(nxt_clip.triangles) <= n:
                 break
             target = int(target * n / len(nxt_clip.triangles) * 0.97)
-        cur, cur_clip = nxt, nxt_clip
-        mean, p95 = m34.deviation(samples, cur_clip)
-        holes = m34.floor_hole_ratio(cur_clip, P_floor)
-        rows.append((cur_clip, p95, holes, n))
-        print(f"  {n:>9,} ({len(cur_clip.triangles):>9,}) | {mean * 1000:5.1f} / {p95 * 1000:5.1f} mm | 바닥 구멍 {holes:.1%}")
+        if n not in aside:
+            cur, cur_clip = nxt, nxt_clip
+        mean, p95 = m34.deviation(samples, nxt_clip)
+        holes = m34.floor_hole_ratio(nxt_clip, P_floor)
+        rows.append((nxt_clip, p95, holes, n))
+        print(f"  {n:>9,} ({len(nxt_clip.triangles):>9,}) | {mean * 1000:5.1f} / {p95 * 1000:5.1f} mm | 바닥 구멍 {holes:.1%}")
     return rows
 
 
@@ -334,11 +340,12 @@ def model_sdf(tile, floor_z=None):
                                     cz=floor_z - SUPPORT_THICK / 2, sx=x1 - x0, sy=y1 - y0, sz=SUPPORT_THICK)
 
 
-def write_tile(folder, tile, visual, collision, floor_z=None, config=MODEL_CONFIG):
+def write_tile(folder, tile, visual, collision, floor_z=None, config=MODEL_CONFIG, scan=None, at=None):
     """models/<타일>/ 에 파일을 쓰고 (텍스처 한 변 px, 파일 크기 MB 딕셔너리)를 돌려준다. floor_z 는 바닥 받침 윗면 높이 (None 이면 받침 없음).
-    물체 모델(43번)도 이 함수로 쓴다 (tile = {name, bounds}, config = 그 파일 이름을 적은 model.config 양식)."""
+    물체 모델(43번)도 이 함수로 쓴다 (tile = {name, bounds}, config = 그 파일 이름을 적은 model.config 양식).
+    scan, at 은 34번 bake_texture 로 간다 (원본 점 색)."""
     folder.mkdir(parents=True, exist_ok=True)
-    textured, cell, size = m34.bake_texture(visual)
+    textured, cell, size = m34.bake_texture(visual, scan, at)
     collision = o3d.geometry.TriangleMesh(collision)
     collision.vertex_colors = o3d.utility.Vector3dVector(np.zeros((0, 3)))  # 충돌용은 색이 필요 없다
     for m in (textured, collision):
@@ -518,6 +525,8 @@ def main():
                         help="43번이 만든 물체 모델(data/<이름>/objects/)을 월드에 include 하고, 그 물체의 점은 타일에서 뺀다")
     parser.add_argument("--floor-support", action="store_true",
                         help="타일마다 바닥 받침 상자(floor_support)를 넣는다. 기본은 뺀다: 받침 아랫면을 바닥으로 읽는 도구는 월드를 올려서 로봇이 못 걷는다")
+    parser.add_argument("--texture-color", choices=["vertex", "scan"], default="vertex",
+                        help="텍스처 색: vertex = 꼭짓점 색을 섞음, scan = 원본 점의 색 (31번 --color-cloud 가 있어야 한다. 삼각형도 줄어든다)")
     parser.add_argument("--texture-px", type=int, default=TEXTURE_PX, help=f"타일 텍스처 한 변 목표 [px] (기본 {TEXTURE_PX}). 전체 픽셀을 단일 파일과 맞추려면 4096 / 타일 수의 제곱근")
     args = parser.parse_args()
     if args.tile_workers > 1 and "fork" not in mp.get_all_start_methods():
@@ -529,6 +538,7 @@ def main():
     voxel = json.loads((folder / "inspect.json").read_text())["voxel"]
     pcd = o3d.io.read_point_cloud(str(folder / "normals.ply"))
     P = np.asarray(pcd.points)
+    scan = load_color_cloud(folder) if args.texture_color == "scan" else None
     grid = [int(v) for v in args.grid.lower().split("x")] if args.grid else None
     tiles = make_tiles(P, args.tile_size, grid)
     keep, object_rows = np.ones(len(P), bool), []   # keep: 타일 재구성에 쓸 점 (구조물). 물체 모델이 된 덩어리의 점은 뺀다
@@ -547,7 +557,7 @@ def main():
 
     area = {t['name']: (t['bounds'][2] - t['bounds'][0]) * (t['bounds'][3] - t['bounds'][1]) for t in tiles}
     share = lambda total, name: int(total * area[name] / sum(area.values()))   # 타일 몫 (면적 비례)
-    meshes, report = {}, dict(tiles=[], seams=[])
+    meshes, report = {}, dict(texture_color=args.texture_color, tiles=[], seams=[])
     t_all = time.time()
 
     def build_tile(t, n_threads=-1):
@@ -572,12 +582,15 @@ def main():
         vis_cap, col_cap = VISUAL_MAX, COLLISION_MAX
         vis_min = min(VISUAL_MAX, max(m34.VISUAL_MIN, int(VISUAL_DENSITY * (b[2] - b[0]) * (b[3] - b[1]))))
         why = f"{VISUAL_DENSITY:,}개/m² x 타일 면적"
+        if scan is not None and vis_min > SCAN_VISUAL_MIN:
+            vis_min, why = SCAN_VISUAL_MIN, "원본 점 색"
         if args.visual_total:   # 전체 목표를 면적 비례로 나눈 몫이 최소이자 상한
             vis_cap = vis_min = min(VISUAL_MAX, share(args.visual_total, t["name"]))
             why = f"전체 {args.visual_total:,}개 중 면적 몫"
         if args.collision_total:
             col_cap = min(COLLISION_MAX, share(args.collision_total, t["name"]))
-        rows = make_table(mesh, b, P_floor, extra=[n for n in (vis_cap, col_cap) if n < VISUAL_MAX])
+        rows = make_table(mesh, b, P_floor, extra=[n for n in (vis_cap, col_cap) if n < VISUAL_MAX],
+                          aside=[SCAN_VISUAL_MIN] if scan is not None else [])
         visual, v_ok = pick(rows, m34.VISUAL_TOL, vis_min, vis_cap)
         collision, c_ok = pick(rows, m34.COLLISION_TOL, 0, col_cap)
         print(f"[선택] 보기용 {len(visual.triangles):,}개 (최소 {vis_min:,}개 = {why}){'' if v_ok else ' (기준 5 mm를 못 맞춤: 예산 안에서 가장 큰 것)'}, "
@@ -598,7 +611,8 @@ def main():
             print("[바닥 받침] 넣지 않음 (--floor-support 로 넣는다)")
         else:
             print(f"[바닥 받침] 타일 전체 크기 상자, 윗면 z = {floor_z:+.3f} m (바닥 점 높이의 {FLOOR_PCT}% 지점)")
-        size, sizes = write_tile(out / "models" / t["name"], t, visual, collision, floor_z)
+        size, sizes = write_tile(out / "models" / t["name"], t, visual, collision, floor_z,
+                                 scan=None if scan is None else m34.near_scan(scan, b[:2], b[2:]))
         print(f"[내보내기] 텍스처 {size} x {size} px, 파일 " + ", ".join(f"{k} {v:.1f} MB" for k, v in sorted(sizes.items())))
         entry = dict(name=t["name"], bounds=b, visual_triangles=len(visual.triangles),
                      collision_triangles=len(collision.triangles), texture_px=size, floor_support_z=floor_z,

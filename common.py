@@ -35,3 +35,16 @@ def height_colors(points):
     z = points[:, 2]
     s = (z - z.min()) / max(np.ptp(z), 1e-9)
     return np.stack([np.clip(2 * s - 1, 0, 1), 1 - np.abs(2 * s - 1), np.clip(1 - 2 * s, 0, 1)], axis=1)
+
+
+# 텍스처에 입힐 원본 색 (31번 --color-cloud 가 쓰고 38·43번 --texture-color scan 이 읽는다)
+COLOR_CLOUD = "color_cloud.npz"
+
+
+def load_color_cloud(folder):
+    """원본 점의 (위치 (n, 3) float32 [m], 색 (n, 3) uint8). 좌표는 prepared.ply 와 같고 x 순으로 늘어서 있다."""
+    path = folder / COLOR_CLOUD
+    if not path.is_file():
+        raise SystemExit(f"{path} 가 없다. 31번을 --color-cloud 로 다시 돌린다 (--texture-color scan 에 필요하다)")
+    with np.load(path) as z:
+        return z["points"], z["colors"]

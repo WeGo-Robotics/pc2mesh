@@ -382,10 +382,16 @@ def _round(v, digits=3):
 
 # ── 단계. 저마다 (지표, 항목별 수치) 를 돌려준다 ──
 
+def _texture_color(r):
+    """원본 점 색을 텍스처에 쓰면 38·43번에 줄 인자. 기본 (꼭짓점 색)이면 빈 목록."""
+    return ["--texture-color", "scan"] if r.cfg["tiles"]["texture_color"] == "scan" else []
+
+
 def stage_prepare(r):
     c = r.cfg["prepare"]
     r.script("prepare", r.command(SCRIPTS["prepare"], str(r.input), "--name", r.name, "--no-view",
-                               "--voxel", _num(c["voxel"]), f"--up={c['up']}", "--scale", _num(c["scale"])))
+                               "--voxel", _num(c["voxel"]), f"--up={c['up']}", "--scale", _num(c["scale"]),
+                               *["--color-cloud"] * bool(_texture_color(r))))
     info = r.read_json("prepare", "inspect.json")
     keys = ("points_raw", "points", "voxel", "size_m", "height_m", "tilt_deg", "has_colors")
     metrics = {k: _round(info[k]) for k in keys if k in info}
@@ -462,7 +468,8 @@ def stage_objects(r):
             return
         r.progress.emit("objects", state["done"], state["total"])
 
-    r.script("objects", r.command(SCRIPTS["objects"], r.name, "--min-points", str(r.cfg["objects"]["min_points"])), on_line=on_line)
+    r.script("objects", r.command(SCRIPTS["objects"], r.name, "--min-points", str(r.cfg["objects"]["min_points"]),
+                                  *_texture_color(r)), on_line=on_line)
     rows = r.read_json("objects", "objects/objects.json").get("objects", [])
     keys = ("points", "visual_triangles", "collision_triangles", "texture_px")
     items = [dict(id=row["name"], **{k: row[k] for k in keys if k in row}) for row in rows]
@@ -487,7 +494,7 @@ def stage_tiles(r):
     c = r.cfg["tiles"]
     argv = r.command(SCRIPTS["tiles"], r.name, "--gz", r.cfg["world"]["gazebo"], "--tile-size", _num(c["tile_size"]),
                   "--overlap", _num(c["overlap"]), "--texture-px", str(c["texture_px"]), "--density-quantile", _num(c["density_quantile"]),
-                  "--tile-workers", str(r.cfg["run"]["tile_workers"]))
+                  "--tile-workers", str(r.cfg["run"]["tile_workers"]), *_texture_color(r))
     for key, flag in (("grid", "--grid"), ("depth", "--depth"), ("visual_total", "--visual-total"), ("collision_total", "--collision-total")):
         if c[key] is not None:
             argv += [flag, str(c[key])]
